@@ -1,72 +1,177 @@
 # Resonance
+### Deep Learning-Based CSI Recovery for 5G/6G Massive MIMO
 
-Physics-Informed ConvNeXt Architecture for 6G Massive MIMO Channel Denoising
+A deep learning pipeline that learns to reconstruct clean Channel State Information (CSI) 
+matrices from noise-corrupted observations — replacing hand-crafted signal processing 
+estimators with a neural network trained directly on ray-tracing channel data.
 
----
+## Results
 
-## Overview
-**Resonance** is a state-of-the-art deep learning architecture designed to denoise Massive MIMO Channel State Information (CSI) for 5G and 6G networks. 
-While traditional AI models act as "black boxes" that can hallucinate physically impossible signals, Resonance utilizes a **Physics-Informed Neural Network (PINN)** loss function to guarantee that its high-speed denoised outputs strictly adhere to real-world radio frequency physics. 
+| SNR | Corrupted Input | Resonance AI | Gain |
+|-----|----------------|--------------|------|
+| 0 dB | 0.0 dB NMSE | −23.9 dB NMSE | **+23.9 dB** |
+| 10 dB | −10.0 dB NMSE | −24.0 dB NMSE | **+14.0 dB** |
+| 20 dB | −20.0 dB NMSE | −24.0 dB NMSE | **+4.0 dB** |
 
----
+**BER at SNR=10 dB:** 0.163 (corrupted) → 0.003 (AI) — **98.2% reduction**
 
-## Problem Statement
-- **Noisy channel matrices** severely degrade wireless system capacity and beamforming accuracy.
-- Classical methods (Least Squares, Wiener filters) assume linear Gaussian noise and fail in complex, low-SNR multipath environments.
-- Standard AI models (Vision Transformers, basic CNNs) treat RF data like square photographs, leading to spatial geometry erasure and the generation of mathematically impossible radio waves.
-- Processing raw Phase data introduces complex $2\pi$ wrap-around discontinuities that break standard error calculations.
-
----
-
-## The Resonance Solution & Data Pipeline
-Resonance discards artificial zero-padding and processes data in its native 3GPP hardware geometry using a high-performance HDF5 streaming pipeline.
-
-- **Source:** DeepMIMO synthetic ray-tracing dataset.
-- **Hardware Grid:** Native `128 x 256` rectangular arrays (128 Antennas, 256 Subcarriers).
-- **Data Representation:** Cartesian Decomposition. Signals are split into Real ($I$) and Imaginary ($Q$) grids `(128, 256, 2)`, completely eliminating phase wrap-around errors.
-- **Generalization:** Zero-shot multi-scenario training. The pipeline streams continuous chunks of both indoor (e.g., I2_28b) and outdoor (e.g., O1_60) environments to prevent geographic overfitting.
-- **Dynamic SNR:** Noise variance is dynamically injected per-batch during training to simulate real-time user mobility and varying distances from the cell tower.
+![Summary Poster](visualizations/summary_poster.png)
 
 ---
 
-## Model Architecture
-**Physics-Informed ConvNeXt U-Net (2D PINN)**
+## Problem
 
-- **ConvNeXt Backbone:** Replaces legacy convolutional layers with modern ConvNeXt blocks (large 7x7 depthwise convolutions, inverted bottlenecks, and LayerNorm). This provides the massive analytical capability of a Vision Transformer with the lightweight VRAM footprint and speed of a CNN.
-- **U-Net Geometry:** Encoder-Decoder structure with skip connections to preserve high-resolution spatial details while compressing noise out of the latent space.
-- **Physics-Informed Loss Function:** The model is constrained by a custom dual-objective loss function:
-  1. **Accuracy:** Normalized Mean Square Error (NMSE) against the ground truth.
-  2. **Physics (Spatial Correlation):** A penalty applied to adjacent antenna variance, forcing the network to respect the physical spacing and correlation of the Massive MIMO array.
+5G base stations need accurate Channel State Information (CSI) to beamform correctly. In practice, the channel matrix is estimated from pilot signals and is always noise-corrupted — especially at cell edges, in high-mobility scenarios, and in mmWave bands where path loss is severe.
 
----
-
-## Telecom Evaluation Metrics
-Instead of relying solely on computer science metrics (Loss/MSE), Resonance translates its performance directly into telecommunications business value:
-- **Effective SINR Gain (dB):** Measuring the exact increase in Signal-to-Interference-plus-Noise Ratio post-inference.
-- **Spectral Efficiency (bps/Hz):** Calculating the theoretical throughput increase using the Shannon Capacity formula.
-- **Bit Error Rate (BER):** Evaluating the reliability of the reconstructed signal through a simulated 64-QAM modulation scheme.
+This project trains a ConvNeXt U-Net to map corrupted channel observations → clean CSI 
+matrices. Instead of assuming a noise model like classical methods do, the network learns 
+the physical structure of the channel — antenna spatial correlations, multipath delay 
+patterns, and frequency coherence — purely from data. At inference time it runs a single 
+forward pass: input is the noisy channel matrix, output is the denoised estimate.
 
 ---
 
-## Contributions & Unique Differentiators
-- **"Safe AI" Guarantee:** The PINN loss function acts as a mathematical guardrail, ensuring RF engineers can trust the model's physical viability.
-- **Rectangular Native Processing:** No square-image padding. The model learns the exact dimensions of the 128-antenna array.
-- **RAM-Safe HDF5 Streaming:** Custom `tf.data.Dataset` generators allow for training on 50,000+ massive user grids without exceeding local system memory or GPU limits.
-- **Mixed Precision:** Built to utilize RTX Tensor Cores (`mixed_float16`) for hyper-accelerated training.
+## Architecture
+
+```
+Input (128, 256, 2)
+        │
+    ConvNeXt Stem ──────────────────────────────────────────┐
+        │                                                    │ enc1 (32ch)
+    Downsample + ConvNeXt ──────────────────────────────────┤
+        │                                                    │ enc2 (64ch)
+    Downsample + ConvNeXt ──────────────────────────────────┤
+        │                                                    │ enc3 (128ch)
+    Downsample + ConvNeXt                                    │
+        │                                                    │
+    ── BOTTLENECK (256ch) ──                                 │
+    ConvNeXt × 2 + CBAM Channel Attention                   │
+        │                                                    │
+    Upsample + Attention Gate ◄─────────────────────────────┘ (enc3)
+        │
+    Upsample + Attention Gate ◄─────────────────────────────── (enc2)
+        │
+    Upsample + Attention Gate ◄─────────────────────────────── (enc1)
+        │
+    Final Upsample (16ch)
+        │
+    Output Conv (128, 256, 2)
+```
+
+- **ConvNeXt blocks** — 7×7 depthwise convolutions capture long-range antenna correlations without the compute cost of self-attention
+- **Attention Gates** — decoder selectively focuses on encoder features, suppressing noise-dominated regions of the channel
+- **CBAM Channel Attention** — bottleneck learns which feature maps correspond to dominant propagation modes
+- **Linear output activation** — I/Q values are unbounded real numbers
 
 ---
 
-## Status
-- [x] Cartesian I/Q data generation and HDF5 chunking complete.
-- [x] Dynamic noise injection and hardware-optimized data pipeline established.
-- [x] Physics-Informed (NMSE + Spatial Correlation) custom loss function integrated.
-- [x] ConvNeXt U-Net architecture built and compiled.
-- [x] Telecom metrics translation engine (SINR, Capacity, BER) operational.
-- [ ] Large-scale (50k+ samples) multi-environment training execution.
-- [ ] Edge-device quantization for real-time SDR deployment.
+## Loss Function
+
+Four-component physics-informed loss:
+
+```
+L = NMSE                          # reconstruction accuracy
+  + λ_phys × physics_penalty      # adjacent-antenna spatial correlation
+  + λ_spec × spectral_loss        # FFT domain accuracy (impulse response)
+  + λ_mag  × magnitude_loss       # channel amplitude accuracy
+```
+
+The physics penalty enforces spatial correlation of Uniform Planar Arrays — adjacent antennas must have smoothly varying channels, derived from the array steering vector geometry. The spectral loss ensures accuracy in the delay domain, not just per-subcarrier.
+
+Default weights: `λ_phys=0.10`, `λ_spec=0.10`, `λ_mag=0.05`
+
+---
+
+## Dataset
+
+**DeepMIMO O1_28** — outdoor street environment at 28 GHz (mmWave 5G), generated with Remcom Wireless InSite ray-tracing.
+
+- 128-antenna Uniform Planar Array (16×8) × 256 OFDM subcarriers
+- **25,000 channel samples** (5 user rows × 5,000 users)
+- **Train / Val / Test:** 12,453 / 1,099 / 1,099 samples
+- I/Q Cartesian decomposition — avoids 2π phase discontinuity errors from polar representation
+- Raw .mat files not included (13 GB) — download from [deepmimo.net](https://deepmimo.net)
+
+---
+
+## Project Structure
+
+```
+Resonance/
+├── dgen_o1_28.py       # Step 1: Build channel matrices from raw .mat files
+├── preprocess_2.py     # Step 2: Clean, normalize, split into train/val/test
+├── model.py            # Architecture + loss function + metrics
+├── train.py            # Training loop with cosine annealing
+├── eval.py             # Full evaluation + all visualizations
+│
+├── logs/
+│   └── training_log.csv
+├── weights/            # not in repo — generated after training
+└── visualizations/
+    ├── summary_poster.png
+    ├── heatmaps_sample0.png
+    ├── heatmaps_sample1.png
+    ├── nmse_vs_snr.png
+    ├── ber_vs_snr.png
+    ├── spectral_sample0.png
+    └── training_curves.png
+```
+
+---
+
+## Setup
+
+```bash
+pip install tensorflow numpy scipy matplotlib scikit-learn
+```
+
+Tested on Python 3.10, TensorFlow 2.10, Windows with CUDA GPU. Trained on RTX 3070 Ti Laptop (6GB VRAM).
+
+---
+
+## Usage
+
+```bash
+# 1. Generate channel matrices from raw DeepMIMO .mat files
+python dgen_o1_28.py
+
+# 2. Preprocess — clean, normalize, split
+python preprocess_2.py
+
+# 3. Train
+python train.py
+
+# 4. Evaluate and generate all visualizations
+python eval.py
+```
+
+Edit the `CONFIG` block at the top of each file to set your data paths before running.
+
+---
+
+## Training Details
+
+| Parameter | Value |
+|-----------|-------|
+| Batch size | 4 |
+| Optimizer | Adam |
+| LR schedule | Cosine annealing 1e-3 → 1e-6 with 200-step warmup |
+| Gradient clipping | 1.0 (global norm) |
+| Augmentation | On-the-fly AWGN, random std 0.02–0.05 |
+| Early stopping | Patience 12 on val NMSE |
+| Best val NMSE | −18.75 dB |
+
+---
+
+## Roadmap
+
+- Zero-shot generalization testing (train on 28 GHz outdoor, test on 2.4 GHz indoor)
+- Benchmark against LMMSE estimator
+- Explore State Space Models (Mamba) as backbone alternative
+- Inference latency profiling for real-time deployment
 
 ---
 
 ## License
-This project is for academic and research purposes. 
-Feel free to fork and experiment, but cite appropriately if used in publications.
+
+Academic and research use only. Cite appropriately if used in publications.
